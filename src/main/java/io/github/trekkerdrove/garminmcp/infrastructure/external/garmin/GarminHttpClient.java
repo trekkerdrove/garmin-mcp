@@ -5,6 +5,11 @@ import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.text.ParseException;
 import java.time.Duration;
 import java.time.Instant;
@@ -13,6 +18,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -49,6 +55,7 @@ public class GarminHttpClient implements GarminActivityProbe, GarminArchive {
     private static final String TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token";
     private static final String RATE_LIMITED = "garmin_rate_limited";
     private static final int RATE_LIMIT_BODY_BYTES = 4096;
+    private static final int TOKEN_BYTES = 16384;
     private static final int JSON_BYTES = 4 * 1024 * 1024;
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final ScheduledExecutorService DEADLINES =
@@ -61,11 +68,16 @@ public class GarminHttpClient implements GarminActivityProbe, GarminArchive {
 
     @Autowired
     GarminHttpClient(@Value("${garmin.api-key}") String apiKey) {
-        this(apiKey, "https://personal.connectapi.garmin.com");
+        this(apiKey, "https://personal.connectapi.garmin.com", Path.of("/etc/secrets/garmin_access_token.json"));
     }
 
     public GarminHttpClient(String apiKey, String baseUrl) {
+        this(apiKey, baseUrl, null);
+    }
+
+    GarminHttpClient(String apiKey, String baseUrl, Path temporaryTokenFile) {
         this.apiKey = apiKey;
+        this.cachedToken = loadTemporaryToken(temporaryTokenFile);
         var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
         var factory = new JdkClientHttpRequestFactory(http);
         factory.setReadTimeout(Duration.ofSeconds(10));
@@ -284,19 +296,54 @@ public class GarminHttpClient implements GarminActivityProbe, GarminArchive {
         byte[] response = client.post().uri(TOKEN_PATH)
                 .header(HttpHeaders.AUTHORIZATION, "ApiKey " + apiKey)
                 .accept(MediaType.ALL)
-                .exchange((request, reply) -> boundedBody(reply, 16384, TOKEN_PATH));
+                .exchange((request, reply) -> boundedBody(reply, TOKEN_BYTES, TOKEN_PATH));
         if (response == null || response.length == 0) {
             throw new ParseException("Garmin returned an empty token", 0);
         }
         String value = new String(response, StandardCharsets.UTF_8).strip();
+        cachedToken = parseToken(value, requestedAt);
+        return cachedToken;
+    }
+
+    private Token loadTemporaryToken(Path file) {
+        if (file == null || apiKey.isBlank()) {
+            return null;
+        }
+        try (var stream = Files.newInputStream(file)) {
+            byte[] body = stream.readNBytes(TOKEN_BYTES + 1);
+            if (body.length > TOKEN_BYTES) {
+                return null;
+            }
+            JsonNode secret = JSON.readTree(body);
+            String expectedKey = HexFormat.of().formatHex(
+                    MessageDigest.getInstance("SHA-256").digest(apiKey.getBytes(StandardCharsets.UTF_8)));
+            if (secret == null || !expectedKey.equals(secret.path("apiKeySha256").asString(""))) {
+                return null;
+            }
+            String value = secret.path("accessToken").asString("");
+            if (!value.isEmpty() && value.chars().allMatch(character -> character > 0x20 && character < 0x7f)) {
+                Token token = parseToken(value, Instant.now());
+                if (Instant.now().plusSeconds(30).isBefore(token.expiresAt())) {
+                    LOG.info("Loaded a temporary Garmin Personal API access token");
+                    return token;
+                }
+            }
+        } catch (NoSuchFileException absent) {
+            return null;
+        } catch (IOException | ParseException | JacksonException | NoSuchAlgorithmException invalid) {
+            LOG.warn("Could not load the temporary Garmin Personal API access token");
+        }
+        return null;
+    }
+
+    private static Token parseToken(String value, Instant requestedAt) throws ParseException {
         var expires = SignedJWT.parse(value).getJWTClaimsSet().getExpirationTime();
         if (expires == null || !Instant.now().isBefore(expires.toInstant())) {
             throw new ParseException("Garmin returned a token without a usable expiry", 0);
         }
         Instant maximumExpiry = requestedAt.plus(Duration.ofHours(24));
         Instant expiry = expires.toInstant();
-        cachedToken = new Token(value, expiry.isBefore(maximumExpiry) ? expiry : maximumExpiry);
-        return cachedToken;
+        return new Token(value, expiry.isBefore(maximumExpiry) ? expiry : maximumExpiry);
     }
 
     private synchronized void invalidate(Token token) {
