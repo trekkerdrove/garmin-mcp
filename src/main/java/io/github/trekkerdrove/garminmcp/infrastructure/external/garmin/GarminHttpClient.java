@@ -8,10 +8,14 @@ import java.nio.charset.StandardCharsets;
 import java.text.ParseException;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -21,6 +25,8 @@ import io.github.trekkerdrove.garminmcp.application.port.out.GarminArchive;
 
 import com.nimbusds.jwt.SignedJWT;
 import io.github.trekkerdrove.garminmcp.application.port.out.GarminActivityProbe;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
@@ -39,7 +45,10 @@ import tools.jackson.databind.node.NullNode;
 @Component
 public class GarminHttpClient implements GarminActivityProbe, GarminArchive {
 
+    private static final Logger LOG = LoggerFactory.getLogger(GarminHttpClient.class);
     private static final String TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token";
+    private static final String RATE_LIMITED = "garmin_rate_limited";
+    private static final int RATE_LIMIT_BODY_BYTES = 4096;
     private static final int JSON_BYTES = 4 * 1024 * 1024;
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final ScheduledExecutorService DEADLINES =
@@ -47,6 +56,7 @@ public class GarminHttpClient implements GarminActivityProbe, GarminArchive {
 
     private final RestClient client;
     private final String apiKey;
+    private final Map<String, Instant> retryAtByPath = new ConcurrentHashMap<>();
     private Token cachedToken;
 
     @Autowired
@@ -78,7 +88,7 @@ public class GarminHttpClient implements GarminActivityProbe, GarminArchive {
                 case "missing_garmin_key" -> Outcome.MISSING_KEY;
                 case "invalid_garmin_key" -> Outcome.INVALID_KEY;
                 case "garmin_access_denied" -> Outcome.ACCESS_DENIED;
-                case "garmin_rate_limited" -> Outcome.RATE_LIMITED;
+                case RATE_LIMITED -> Outcome.RATE_LIMITED;
                 default -> Outcome.UNAVAILABLE;
             };
         }
@@ -138,10 +148,11 @@ public class GarminHttpClient implements GarminActivityProbe, GarminArchive {
         }
         Token token = null;
         try {
+            checkRateLimit(route.path);
             token = accessToken();
             return client.get().uri(uri -> buildUri(uri, route, query, pathValues))
                     .header(HttpHeaders.AUTHORIZATION, "Bearer " + token.value()).accept(MediaType.ALL)
-                    .exchange((request, response) -> boundedBody(response, limit));
+                    .exchange((request, response) -> boundedBody(response, limit, route.path));
         } catch (GarminFailure failure) {
             if (token == null && failure.status().equals("not_found")) {
                 throw new GarminFailure("garmin_unavailable");
@@ -169,19 +180,22 @@ public class GarminHttpClient implements GarminActivityProbe, GarminArchive {
         return uri.build(values.toArray());
     }
 
-    private static byte[] boundedBody(ClientHttpResponse response, int limit) throws IOException {
+    private byte[] boundedBody(ClientHttpResponse response, int limit, String path) throws IOException {
         // Spring drains the response on close; close the stream first to abort oversized or rejected bodies.
         try (var stream = response.getBody()) {
             int status = response.getStatusCode().value();
             if (status == 204) {
                 return null;
             }
+            if (status == 429) {
+                recordRateLimit(path, response.getHeaders(), stream);
+                throw new GarminFailure(RATE_LIMITED);
+            }
             if (status != 200) {
                 throw new GarminFailure(switch (status) {
                     case 401 -> "garmin_unauthorized";
                     case 403 -> "garmin_access_denied";
                     case 404 -> "not_found";
-                    case 429 -> "garmin_rate_limited";
                     default -> "garmin_unavailable";
                 });
             }
@@ -189,6 +203,51 @@ public class GarminHttpClient implements GarminActivityProbe, GarminArchive {
                 throw new GarminFailure("response_too_large");
             }
             return readLimitedStream(stream, limit);
+        }
+    }
+
+    private void checkRateLimit(String path) {
+        Instant retryAt = retryAtByPath.get(path);
+        if (retryAt != null && Instant.now().isBefore(retryAt)) {
+            throw new GarminFailure(RATE_LIMITED);
+        }
+    }
+
+    private void recordRateLimit(String path, HttpHeaders headers, InputStream stream) {
+        Instant now = Instant.now();
+        Instant retryAt = retryAfter(headers.getFirst(HttpHeaders.RETRY_AFTER), now);
+        String contentType = headers.getFirst(HttpHeaders.CONTENT_TYPE);
+        boolean json = contentType != null && contentType.startsWith("application/json");
+        boolean challenge = "challenge".equalsIgnoreCase(headers.getFirst("cf-mitigated"));
+        if (!retryAt.isAfter(now) && json && headers.getContentLength() <= RATE_LIMIT_BODY_BYTES) {
+            try {
+                JsonNode error = JSON.readTree(readLimitedStream(stream, RATE_LIMIT_BODY_BYTES));
+                if (error != null && error.path("retryInSeconds").isIntegralNumber()) {
+                    retryAt = retryAfter(error.path("retryInSeconds").asString(), now);
+                }
+            } catch (IOException | JacksonException | GarminFailure ignored) {
+                // The HTTP status still identifies the failure when the optional body is unreadable.
+            }
+        }
+        if (retryAt.isAfter(now)) {
+            retryAtByPath.merge(path, retryAt, (previous, next) -> previous.isAfter(next) ? previous : next);
+        }
+        LOG.warn("Garmin Personal API returned HTTP 429 for {} (retryAt={}, json={}, edgeChallenge={})",
+                path, retryAt.isAfter(now) ? retryAt : "unspecified", json, challenge);
+    }
+
+    private static Instant retryAfter(String value, Instant now) {
+        if (value == null) {
+            return now;
+        }
+        try {
+            return now.plusSeconds(Math.max(0, Integer.parseInt(value.strip())));
+        } catch (NumberFormatException ignored) {
+            try {
+                return ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+            } catch (DateTimeParseException invalid) {
+                return now;
+            }
         }
     }
 
@@ -220,11 +279,12 @@ public class GarminHttpClient implements GarminActivityProbe, GarminArchive {
             return cachedToken;
         }
 
+        checkRateLimit(TOKEN_PATH);
         Instant requestedAt = Instant.now();
         byte[] response = client.post().uri(TOKEN_PATH)
                 .header(HttpHeaders.AUTHORIZATION, "ApiKey " + apiKey)
                 .accept(MediaType.ALL)
-                .exchange((request, reply) -> boundedBody(reply, 16384));
+                .exchange((request, reply) -> boundedBody(reply, 16384, TOKEN_PATH));
         if (response == null || response.length == 0) {
             throw new ParseException("Garmin returned an empty token", 0);
         }

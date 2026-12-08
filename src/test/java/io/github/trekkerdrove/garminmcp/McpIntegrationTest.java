@@ -31,8 +31,11 @@ import io.github.trekkerdrove.garminmcp.application.port.out.StrengthExerciseCat
 import io.github.trekkerdrove.garminmcp.application.port.out.StrengthExerciseCatalog.Exercise;
 import io.github.trekkerdrove.garminmcp.application.service.CheckGarminConnectionService;
 import io.github.trekkerdrove.garminmcp.infrastructure.external.garmin.GarminHttpClient;
+import io.github.trekkerdrove.garminmcp.infrastructure.external.garmin.GarminRoute;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -109,6 +112,45 @@ class McpIntegrationTest {
         var client = new GarminHttpClient("fake-secret\ninvalid", "http://127.0.0.1:" + GARMIN.getAddress().getPort());
         var checkConnection = new CheckGarminConnectionService(client);
         assertThat(checkConnection.checkConnection()).isEqualTo(new ConnectionResult("invalid_garmin_key", null));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void holdsRequestsUntilTheGarminRateLimitExpires(boolean tokenRateLimited) throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var tokenRequests = new AtomicInteger();
+        var activityRequests = new AtomicInteger();
+        String garminToken = jwt("garmin", "garmin-api", 3600);
+        server.createContext("/personalapitoken-service/personal-api/personal-api-key/token", exchange -> {
+            tokenRequests.incrementAndGet();
+            if (tokenRateLimited) {
+                exchange.getResponseHeaders().set("Retry-After", "60");
+                reply(exchange, 429, "text/plain", "Too many requests");
+                return;
+            }
+            reply(exchange, 200, "text/plain", garminToken);
+        });
+        server.createContext("/activitylist-service/activities/search/activities", exchange -> {
+            activityRequests.incrementAndGet();
+            reply(exchange, 429, "application/json", "{\"retryInSeconds\": 60}");
+        });
+        server.createContext("/userprofile-service/userprofile/settings",
+                exchange -> reply(exchange, 200, "application/json", "{}"));
+        server.start();
+        try {
+            var client = new GarminHttpClient("test-key", "http://127.0.0.1:" + server.getAddress().getPort());
+            var connection = new CheckGarminConnectionService(client);
+            var limited = new ConnectionResult("garmin_rate_limited", null);
+            assertThat(connection.checkConnection()).isEqualTo(limited);
+            assertThat(connection.checkConnection()).isEqualTo(limited);
+            if (!tokenRateLimited) {
+                assertThat(client.get(GarminRoute.P1, Map.of()).isObject()).isTrue();
+            }
+            assertThat(tokenRequests).hasValue(1);
+            assertThat(activityRequests).hasValue(tokenRateLimited ? 0 : 1);
+        } finally {
+            server.stop(0);
+        }
     }
 
     @Test
